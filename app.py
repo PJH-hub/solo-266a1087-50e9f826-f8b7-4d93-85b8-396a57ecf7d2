@@ -1,13 +1,16 @@
-"""门店价目副本 / 主库调价队列 —— 跳过与追赶演练页。
+"""门店价目副本 / 主库调价队列 —— 整笔事务的跳过与追赶演练页。
 
 核心语义：
-  * 主库调价队列按提交顺序排列，队首（最旧）一笔可以跳过，后续改价按顺序试跑。
-  * 每条改价要求副本上的“原价 + 版本”同时匹配；不匹配就在整笔事务之前停下，
-    报出事务、商品、预期值与实有值。试跑永不写库。
+  * 主库调价队列按提交顺序（seq）排列；把连续的同一 txn_id 明细视为一笔事务。
+  * 队首事务必须整笔跳过（可能多行），跳过不改副本。
+  * 后续事务逐行按顺序核对“原价 + 版本”；同一商品在一笔内再次改价时，
+    下一条用该商品本笔上一次改价后的值继续核对。任一行不符就在该笔任何
+    改动生效前整笔丢弃，只保留此前完整通过的事务，并报出冲突商品、预期值与实有值。
   * 一次试跑使用同一快照（副本 + 队列 + 同步游标）；从试跑到确认之间，
     副本或队列任何变动都会改变快照指纹，确认因此被拒绝，必须重新试跑。
-  * 确认时在一个 SQLite 事务里提交“跳过队首 + 后续改价”，并推进同步游标；
-    事务内会重新校验指纹与每一笔原价/版本，任何不符则整笔回滚。
+  * 确认只接受仍有效且走到队尾的试跑，在一个 SQLite 事务里提交
+    “整笔跳过队首 + 后续事务改价”，并把游标推进到最后一笔的末行；
+    事务内重新校验指纹与每一行原价/版本，任何不符则整笔回滚。
   * 页面始终可以更正副本的价格和版本（这是演练的一部分，但会让旧试跑失效）。
 """
 from __future__ import annotations
@@ -27,6 +30,8 @@ APP_ROOT = os.path.abspath(os.path.dirname(__file__))
 DB_PATH = os.environ.get("PRICE_DEMO_DB", os.path.join(APP_ROOT, "data", "pricecopy.db"))
 SEED_PATH = os.environ.get("PRICE_DEMO_SEED", os.path.join(APP_ROOT, "seed", "seed.json"))
 TRIAL_TTL_SECONDS = 15 * 60
+# 试跑 payload 版本：旧版本创建的试跑按旧语义（单行跳过）计算，升级后必须重新试跑。
+TRIAL_VERSION = 2
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET", "demo-secret-key-not-for-production")
@@ -218,6 +223,59 @@ def pending_queue(snap: dict) -> list[dict]:
     return [q for q in snap["queue"] if q["seq"] > cursor]
 
 
+def group_transactions(queue: list[dict]) -> list[dict]:
+    """按 seq 顺序把“连续的同一 txn_id 明细”归为一笔事务。
+
+    同一 txn_id 若在队列中不连续出现，则各自成为独立事务；这是队列契约，
+    也兼容旧数据卷里每行一笔事务的写法。
+    """
+    transactions: list[dict] = []
+    for row in queue:
+        if transactions and transactions[-1]["txn_id"] == row["txn_id"]:
+            txn = transactions[-1]
+            txn["rows"].append(row)
+            txn["last_seq"] = row["seq"]
+        else:
+            transactions.append({
+                "txn_id": row["txn_id"],
+                "txn_label": row["txn_label"],
+                "seq": row["seq"],
+                "last_seq": row["seq"],
+                "rows": [row],
+            })
+    return transactions
+
+
+def seq_range(seq: int, last_seq: int) -> str:
+    return str(seq) if seq == last_seq else f"{seq}–{last_seq}"
+
+
+def row_view(q: dict, products: dict) -> dict:
+    p = products.get(q["sku"])
+    return {
+        "seq": q["seq"], "txn_id": q["txn_id"], "txn_label": q["txn_label"],
+        "sku": q["sku"],
+        "name": p["name"] if p else None,
+        "old_price": q["old_price"], "new_price": q["new_price"],
+        "expected_ver": q["expected_ver"], "new_ver": q["new_ver"],
+        "product_found": p is not None,
+        "copy_price": p["price_cents"] if p else None,
+        "copy_version": p["version"] if p else None,
+    }
+
+
+def transaction_view(txn: dict, products: dict, with_rows: bool = True) -> dict:
+    view = {
+        "txn_id": txn["txn_id"],
+        "txn_label": txn["txn_label"],
+        "seq": txn["seq"],
+        "last_seq": txn["last_seq"],
+        "row_count": len(txn["rows"]),
+        "rows": [row_view(q, products) for q in txn["rows"]] if with_rows else [],
+    }
+    return view
+
+
 def main_targets(snap: dict) -> dict:
     """主库视角的最新目标值：该商品在队列中最后一条改价的 new_price/new_ver。"""
     targets: dict[str, dict] = {}
@@ -231,22 +289,45 @@ def main_targets(snap: dict) -> dict:
     return targets
 
 
-def simulate(conn: sqlite3.Connection) -> dict:
-    """用同一快照推演：先跳队首一次，再按提交顺序试跑后续改价。
+def mismatch_entry(field: str, expected, actual, expected_text: str, actual_text: str) -> dict:
+    return {
+        "field": field,
+        "expected": expected, "actual": actual,
+        "expected_text": expected_text, "actual_text": actual_text,
+    }
 
+
+def simulate(conn: sqlite3.Connection) -> dict:
+    """用同一快照推演：先整笔跳过队首事务，再按顺序整笔试跑后续事务。
+
+    语义：
+      * 连续同一 txn_id 的多行是一笔事务；队首整笔跳过，不改副本。
+      * 后续事务逐行按顺序核对原价与版本；同一商品在一笔内再次改价时，
+        用该商品本笔上一次改价后的值继续核对。
+      * 任一行冲突 -> 丢弃这一笔事务里已经发生的全部推演改动，只保留此前
+        整笔通过的结果，并停下不再往后跑。
+      * 走到队尾后，用最终推演值对照主库，列出被跳过那笔里仍存在价差或
+        版本差的商品。
     返回可持久化/展示的 payload；不写任何业务表。
     """
     snap = snapshot(conn)
     fp = fingerprint(snap)
     pending = pending_queue(snap)
     products = {p["sku"]: dict(p) for p in snap["products"]}
+    transactions = group_transactions(pending)
     result: dict = {
+        "trial_version": TRIAL_VERSION,
         "fingerprint": fp,
         "snapshot": {
             "cursor_seq": snap["state"]["cursor_seq"],
             "revision": snap["state"]["revision"],
             "products": snap["products"],
             "pending": pending,
+            "transactions": [
+                {"txn_id": t["txn_id"], "seq": t["seq"], "last_seq": t["last_seq"],
+                 "row_count": len(t["rows"])}
+                for t in transactions
+            ],
         },
         "skipped": None,
         "applied": [],
@@ -262,82 +343,102 @@ def simulate(conn: sqlite3.Connection) -> dict:
         result["summary"] = "队列已空，没有可跳过的队首，也没有后续改价。"
         return result
 
-    head = pending[0]
-    head_product = products.get(head["sku"])
-    result["skipped"] = {
-        "seq": head["seq"], "txn_id": head["txn_id"], "txn_label": head["txn_label"],
-        "sku": head["sku"],
-        "name": head_product["name"] if head_product else None,
-        "old_price": head["old_price"], "new_price": head["new_price"],
-        "expected_ver": head["expected_ver"], "new_ver": head["new_ver"],
-        "product_found": head_product is not None,
-        "copy_price": head_product["price_cents"] if head_product else None,
-        "copy_version": head_product["version"] if head_product else None,
-    }
+    head_txn = transactions[0]
+    result["skipped"] = transaction_view(head_txn, products)
 
-    for q in pending[1:]:
-        p = products.get(q["sku"])
-        # 先比较原价，再比较版本；任一项不符 -> 整笔事务在应用之前停下
-        if p is None:
-            result["conflict"] = {
+    conflicted = False
+    for txn in transactions[1:]:
+        # 记录本笔事务开始前的副本值，冲突时整笔回退。
+        backup = {
+            q["sku"]: dict(products[q["sku"]])
+            for q in txn["rows"] if q["sku"] in products
+        }
+        changed_in_txn: dict[str, int] = {}  # sku -> 本笔内它还活着时最后一次改价的 seq
+        txn_rows: list[dict] = []
+
+        for index, q in enumerate(txn["rows"], start=1):
+            p = products.get(q["sku"])
+            mismatches: list[dict] = []
+            if p is None:
+                mismatches.append(mismatch_entry(
+                    "sku", q["sku"], None, q["sku"], "副本中无此商品",
+                ))
+            else:
+                # 先比较原价，再比较版本；任一项不符 -> 整笔事务在应用之前停下
+                if p["price_cents"] != q["old_price"]:
+                    mismatches.append(mismatch_entry(
+                        "price", q["old_price"], p["price_cents"],
+                        money(q["old_price"]), money(p["price_cents"]),
+                    ))
+                if p["version"] != q["expected_ver"]:
+                    mismatches.append(mismatch_entry(
+                        "version", q["expected_ver"], p["version"],
+                        str(q["expected_ver"]), str(p["version"]),
+                    ))
+
+            if mismatches:
+                for sku, saved in backup.items():
+                    products[sku] = saved
+                first = mismatches[0]
+                result["conflict"] = {
+                    "seq": q["seq"], "txn_id": q["txn_id"], "txn_label": q["txn_label"],
+                    "txn_seq": txn["seq"], "txn_last_seq": txn["last_seq"],
+                    "txn_row_count": len(txn["rows"]), "row_in_txn": index,
+                    "sku": q["sku"], "name": p["name"] if p else None,
+                    "field": first["field"],
+                    "expected": first["expected"], "actual": first["actual"],
+                    "expected_text": first["expected_text"],
+                    "actual_text": first["actual_text"],
+                    "expected_price": q["old_price"],
+                    "actual_price": p["price_cents"] if p else None,
+                    "expected_version": q["expected_ver"],
+                    "actual_version": p["version"] if p else None,
+                    "mismatches": mismatches,
+                    # 本笔内冲突之前已经推演过的明细；它们不进入 applied，整笔丢弃。
+                    "discarded_rows": txn_rows,
+                    "detail": "；".join(
+                        f"{m['field']} 预期 {m['expected_text']} / 实有 {m['actual_text']}"
+                        for m in mismatches
+                    ),
+                }
+                conflicted = True
+                break
+
+            # 行内校验通过；同一商品在本笔内再次改价时，这里读到的是上一次
+            # 改价后的值（p 已在上一条明细末尾更新）。
+            before = dict(p)
+            prior_seq = changed_in_txn.get(q["sku"])
+            p["price_cents"] = q["new_price"]
+            p["version"] = q["new_ver"]
+            changed_in_txn[q["sku"]] = q["seq"]
+            txn_rows.append({
                 "seq": q["seq"], "txn_id": q["txn_id"], "txn_label": q["txn_label"],
-                "sku": q["sku"], "name": None, "field": "sku",
-                "expected_text": q["sku"], "actual_text": "副本中无此商品",
-                "expected_price": q["old_price"], "actual_price": None,
-                "expected_version": q["expected_ver"], "actual_version": None,
-                "mismatches": [{"field": "sku",
-                                "expected_text": q["sku"], "actual_text": "副本中无此商品"}],
-                "detail": f"副本中没有商品 {q['sku']}",
-            }
-            break
-        mismatches = []
-        if p["price_cents"] != q["old_price"]:
-            mismatches.append({
-                "field": "price",
-                "expected": q["old_price"], "actual": p["price_cents"],
-                "expected_text": money(q["old_price"]), "actual_text": money(p["price_cents"]),
+                "sku": q["sku"], "name": p["name"],
+                "old_price": before["price_cents"], "new_price": q["new_price"],
+                "old_version": before["version"], "new_version": q["new_ver"],
+                "within_txn_prior": prior_seq is not None,
+                "prior_seq": prior_seq,
             })
-        if p["version"] != q["expected_ver"]:
-            mismatches.append({
-                "field": "version",
-                "expected": q["expected_ver"], "actual": p["version"],
-                "expected_text": str(q["expected_ver"]), "actual_text": str(p["version"]),
-            })
-        if mismatches:
-            first = mismatches[0]
-            result["conflict"] = {
-                "seq": q["seq"], "txn_id": q["txn_id"], "txn_label": q["txn_label"],
-                "sku": q["sku"], "name": p["name"], "field": first["field"],
-                "expected": first["expected"], "actual": first["actual"],
-                "expected_text": first["expected_text"], "actual_text": first["actual_text"],
-                "expected_price": q["old_price"], "actual_price": p["price_cents"],
-                "expected_version": q["expected_ver"], "actual_version": p["version"],
-                "mismatches": mismatches,
-                "detail": "；".join(
-                    f"{m['field']} 预期 {m['expected_text']} / 实有 {m['actual_text']}"
-                    for m in mismatches
-                ),
-            }
+
+        if conflicted:
             break
-        # 匹配 -> 只在推演副本上应用
-        before = dict(p)
-        p["price_cents"] = q["new_price"]
-        p["version"] = q["new_ver"]
-        result["applied"].append({
-            "seq": q["seq"], "txn_id": q["txn_id"], "txn_label": q["txn_label"],
-            "sku": q["sku"], "name": p["name"],
-            "old_price": before["price_cents"], "new_price": q["new_price"],
-            "old_version": before["version"], "new_version": q["new_ver"],
-        })
+        # 整笔所有明细都通过，才把这一笔计入 applied。
+        applied_txn = transaction_view(txn, products, with_rows=False)
+        applied_txn["rows"] = txn_rows
+        result["applied"].append(applied_txn)
     else:
         result["queue_tail_reached"] = True
 
     result["final_products"] = sorted(products.values(), key=lambda p: p["sku"])
 
-    # 走到队尾后：列出“队首涉及的商品”在推演结果里仍与主库不符的价格或版本。
+    # 走到队尾后：列出被跳过那笔里所有商品在最终推演值下仍与主库不符的项。
     if result["queue_tail_reached"]:
         targets = main_targets(snap)
-        for sku in sorted({head["sku"]}):
+        skipped_skus = []
+        for q in head_txn["rows"]:
+            if q["sku"] not in skipped_skus:
+                skipped_skus.append(q["sku"])
+        for sku in skipped_skus:
             target = targets.get(sku)
             if target is None:
                 continue
@@ -368,17 +469,27 @@ def simulate(conn: sqlite3.Connection) -> dict:
                     "issues": issues,
                 })
 
+    applied_count = sum(len(t["rows"]) for t in result["applied"])
     if result["conflict"]:
         c = result["conflict"]
+        skipped_text = seq_range(head_txn["seq"], head_txn["last_seq"])
+        if c["row_in_txn"] > 1:
+            dropped = f"，本笔冲突前已推演的 {len(c['discarded_rows'])} 条明细一并丢弃"
+        else:
+            dropped = ""
         result["summary"] = (
-            f"跳过队列第 {head['seq']} 笔（{head['txn_label']}）后，"
-            f"第 {c['seq']} 笔（{c['txn_label']}，事务 {c['txn_id']}）校验失败，"
-            f"整笔事务未执行；此前成功推演 {len(result['applied'])} 笔。"
+            f"整笔跳过队首事务 {head_txn['txn_id']}（第 {skipped_text} 行）后，"
+            f"事务 {c['txn_id']}（第 {seq_range(c['txn_seq'], c['txn_last_seq'])} 行）的第 "
+            f"{c['seq']} 行校验失败，整笔未执行{dropped}；此前完整通过 "
+            f"{len(result['applied'])} 笔事务（{applied_count} 条明细）。"
         )
     else:
         result["summary"] = (
-            f"跳过队列第 {head['seq']} 笔（{head['txn_label']}），"
-            f"后续 {len(result['applied'])} 笔全部匹配并推演成功，已走到队尾。"
+            f"整笔跳过队首事务 {head_txn['txn_id']}"
+            f"（第 {seq_range(head_txn['seq'], head_txn['last_seq'])} 行，"
+            f"{len(head_txn['rows'])} 条明细），"
+            f"后续 {len(result['applied'])} 笔事务（{applied_count} 条明细）全部匹配"
+            f"并整笔推演成功，已走到队尾。"
         )
     return result
 
@@ -414,6 +525,10 @@ def find_current_trial(conn: sqlite3.Connection) -> dict | None:
         return None
     trial = dict(row)
     trial["payload"] = json.loads(trial["payload"])
+    if trial["payload"].get("trial_version") != TRIAL_VERSION:
+        # 升级前创建的试跑按旧语义（单行跳过）计算，不能再展示或确认。
+        # 页面视为没有当前试跑；下次试跑会把它标记为已取代。
+        return None
     trial["stale"] = trial["fingerprint"] != fingerprint(snapshot(conn))
     trial["expired"] = trial["expires_at"] < now_iso()
     return trial
@@ -424,7 +539,12 @@ class StaleTrial(Exception):
 
 
 def commit_trial(trial_id: str) -> dict:
-    """一个写事务：校验试跑 -> 二次校验快照与每笔原价/版本 -> 应用 + 跳过 + 推进游标。"""
+    """一个写事务：校验试跑 -> 二次校验快照与每笔原价/版本 -> 应用 + 跳过 + 推进游标。
+
+    提交与试跑共用 simulate() 的整笔语义：逐行按顺序核对并用“本笔内上一次
+    改价后的值”继续；任一行不符整笔回滚。队首整笔（可能多行）只跳过不改副本。
+    游标推进到最后一笔的末行。
+    """
     with _db_lock, closing(connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -433,6 +553,9 @@ def commit_trial(trial_id: str) -> dict:
                 raise StaleTrial("找不到待确认的试跑，或该试跑已处理。请重新试跑。")
             if row["expires_at"] < now_iso():
                 raise StaleTrial("试跑已过期，请重新试跑后再确认。")
+            stored_payload = json.loads(row["payload"])
+            if stored_payload.get("trial_version") != TRIAL_VERSION:
+                raise StaleTrial("试跑来自旧版本逻辑，请重新试跑后再确认。")
             payload = simulate(conn)
             if payload["fingerprint"] != row["fingerprint"]:
                 raise StaleTrial("从试跑到确认之间副本或队列有变动，拒绝确认。请重新试跑。")
@@ -443,35 +566,41 @@ def commit_trial(trial_id: str) -> dict:
                     f"试跑在事务 {payload['conflict']['txn_id']} 处停止，未走到队尾，不能提交。"
                     "请处理冲突后重新试跑。"
                 )
-            pending = payload["snapshot"]["pending"]
-            for q in pending[1:]:  # 队首整笔跳过，不改副本
-                current = conn.execute(
-                    "SELECT price_cents, version FROM branch_products WHERE sku = ?",
-                    (q["sku"],),
-                ).fetchone()
-                if (current is None
-                        or current["price_cents"] != q["old_price"]
-                        or current["version"] != q["expected_ver"]):
-                    raise StaleTrial(
-                        f"提交校验失败：事务 {q['txn_id']} 的商品 {q['sku']} 原价/版本已变化。"
-                        "整笔事务回滚，请重新试跑。"
+            if not payload["queue_tail_reached"]:
+                raise StaleTrial("试跑未走到队尾，不能提交。请处理冲突后重新试跑。")
+
+            # 队首整笔跳过：不改副本。后续事务逐行校验并应用。
+            transactions = group_transactions(payload["snapshot"]["pending"])
+            for txn in transactions[1:]:
+                for q in txn["rows"]:
+                    current = conn.execute(
+                        "SELECT price_cents, version FROM branch_products WHERE sku = ?",
+                        (q["sku"],),
+                    ).fetchone()
+                    if (current is None
+                            or current["price_cents"] != q["old_price"]
+                            or current["version"] != q["expected_ver"]):
+                        raise StaleTrial(
+                            f"提交校验失败：事务 {q['txn_id']} 的商品 {q['sku']} 原价/版本已变化。"
+                            "整笔事务回滚，请重新试跑。"
+                        )
+                    conn.execute(
+                        "UPDATE branch_products SET price_cents = ?, version = ?, updated_at = ? "
+                        "WHERE sku = ?",
+                        (q["new_price"], q["new_ver"], now_iso(), q["sku"]),
                     )
-                conn.execute(
-                    "UPDATE branch_products SET price_cents = ?, version = ?, updated_at = ? "
-                    "WHERE sku = ?",
-                    (q["new_price"], q["new_ver"], now_iso(), q["sku"]),
-                )
-            last_seq = pending[-1]["seq"]
+            cursor_seq = transactions[-1]["last_seq"]
             conn.execute(
                 "UPDATE sync_state SET cursor_seq = ?, revision = revision + 1, updated_at = ? "
                 "WHERE id = 1",
-                (last_seq, now_iso()),
+                (cursor_seq, now_iso()),
             )
             conn.execute("UPDATE trials SET accepted = 1 WHERE id = ?", (trial_id,))
             audit(conn, "commit", json.dumps({
-                "skipped_seq": payload["skipped"]["seq"],
-                "applied": [a["seq"] for a in payload["applied"]],
-                "cursor_seq": last_seq,
+                "skipped_txn": payload["skipped"]["txn_id"],
+                "skipped_rows": [r["seq"] for r in payload["skipped"]["rows"]],
+                "applied": [r["seq"] for t in payload["applied"] for r in t["rows"]],
+                "cursor_seq": cursor_seq,
                 "trial_fingerprint": row["fingerprint"][:12],
             }, ensure_ascii=False))
             conn.execute("COMMIT")
@@ -505,6 +634,7 @@ def index():
     pending = pending_queue(snap)
     products = {p["sku"]: p for p in snap["products"]}
     head = pending[0] if pending else None
+    head_txn = group_transactions(pending)[0] if pending else None
     trial = find_current_trial(conn)
     targets = main_targets(snap)
     last_seq = snap["queue"][-1]["seq"] if snap["queue"] else 0
@@ -517,7 +647,9 @@ def index():
     trial_applied = set()
     conflict_seq = None
     if trial is not None:
-        trial_applied = {a["seq"] for a in trial["payload"]["applied"]}
+        trial_applied = {
+            r["seq"] for t in trial["payload"]["applied"] for r in t["rows"]
+        }
         if trial["payload"]["conflict"]:
             conflict_seq = trial["payload"]["conflict"]["seq"]
     history = [dict(r) for r in conn.execute(
@@ -525,7 +657,7 @@ def index():
     )]
     return render_template(
         "index.html",
-        snap=snap, pending=pending, head=head, products=products,
+        snap=snap, pending=pending, head=head, head_txn=head_txn, products=products,
         trial=trial, history=history, targets=targets, mismatched=mismatched,
         trial_applied=trial_applied, conflict_seq=conflict_seq,
         money=money, last_seq=last_seq,
@@ -546,8 +678,9 @@ def start_trial():
             trial_id = persist_trial(conn, payload)
             audit(conn, "trial", json.dumps({
                 "trial_id": trial_id,
-                "skipped_seq": payload["skipped"]["seq"],
-                "applied": [a["seq"] for a in payload["applied"]],
+                "skipped_txn": payload["skipped"]["txn_id"],
+                "skipped_rows": [r["seq"] for r in payload["skipped"]["rows"]],
+                "applied": [r["seq"] for t in payload["applied"] for r in t["rows"]],
                 "conflict_seq": payload["conflict"]["seq"] if payload["conflict"] else None,
                 "fingerprint": payload["fingerprint"][:12],
                 "snapshot_revision": payload["snapshot"]["revision"],
@@ -573,9 +706,10 @@ def confirm():
         flash(str(exc), "error")
         return redirect(url_for("index"))
     flash(
-        f"已提交：跳过第 {committed['skipped']['seq']} 笔，"
-        f"应用后续 {len(committed['applied'])} 笔改价，同步游标推进到第 "
-        f"{committed['snapshot']['pending'][-1]['seq']} 笔。",
+        f"已提交：整笔跳过事务 {committed['skipped']['txn_id']}"
+        f"（第 {seq_range(committed['skipped']['seq'], committed['skipped']['last_seq'])} 行），"
+        f"应用后续 {len(committed['applied'])} 笔事务，同步游标推进到第 "
+        f"{committed['snapshot']['pending'][-1]['seq']} 行。",
         "ok",
     )
     return redirect(url_for("index"))

@@ -14,7 +14,7 @@
   </div>
   <div class="progress">
     <div class="progress-label">
-      同步进度：已处理到第 <b>{{ snap.state.cursor_seq }}</b> / {{ last_seq }} 笔
+      同步进度：已处理到第 <b>{{ snap.state.cursor_seq }}</b> / {{ last_seq }} 行
     </div>
     {% set pct = (100 * snap.state.cursor_seq / last_seq) if last_seq else 0 %}
     <div class="bar"><div class="bar-fill" style="width: {{ '%.1f'|format(pct) }}%"></div></div>
@@ -42,18 +42,22 @@
 <main class="grid">
   <section class="card queue">
     <h2>主库调价队列 <span class="tag">按提交顺序</span></h2>
-    <p class="hint">队首（第 {{ head.seq if head else '—' }} 笔）可整笔跳过；后续改价按顺序校验“原价 + 版本”。</p>
+    <p class="hint">
+      连续的同一事务编号视为一笔事务。队首事务
+      {% if head_txn %}（第 {{ head_txn.seq }}{% if head_txn.last_seq != head_txn.seq %}–{{ head_txn.last_seq }}{% endif %} 行，{{ head_txn.rows|length }} 条明细）{% endif %}
+      须整笔跳过；后续事务按顺序逐行校验“原价 + 版本”，行内冲突即整笔不执行。序号即队列的 seq。
+    </p>
     <table>
       <thead>
         <tr><th>序号</th><th>事务</th><th>商品</th><th>原价 → 新价</th><th>版本</th><th>状态</th></tr>
       </thead>
       <tbody>
       {% for q in snap.queue %}
-        {% set is_head = head and q.seq == head.seq %}
+        {% set in_head_txn = head_txn and q.seq >= head_txn.seq and q.seq <= head_txn.last_seq %}
         {% set is_applied = trial and q.seq in trial_applied %}
         {% set is_conflict = trial and conflict_seq == q.seq %}
         {% set is_processed = q.seq <= snap.state.cursor_seq %}
-        <tr class="{{ 'head' if is_head else '' }}{{ ' conflict-row' if is_conflict else '' }}">
+        <tr class="{{ 'head' if in_head_txn else '' }}{{ ' conflict-row' if is_conflict else '' }}">
           <td>{{ q.seq }}</td>
           <td>
             <div class="txn">{{ q.txn_label }}</div>
@@ -64,9 +68,9 @@
           <td class="mono">v{{ q.expected_ver }} → v{{ q.new_ver }}</td>
           <td>
             {% if is_processed %}<span class="pill done">已处理</span>
-            {% elif is_head %}<span class="pill headpill">队首 · 可跳过</span>
-            {% elif is_conflict %}<span class="pill bad">冲突 · 停在此笔之前</span>
-            {% elif is_applied %}<span class="pill good">试跑通过</span>
+            {% elif in_head_txn %}<span class="pill headpill">队首事务 · 整笔跳过</span>
+            {% elif is_conflict %}<span class="pill bad">冲突 · 整笔不执行</span>
+            {% elif is_applied %}<span class="pill good">试跑整笔通过</span>
             {% else %}<span class="pill">待试跑</span>{% endif %}
           </td>
         </tr>
@@ -119,7 +123,7 @@
         <select name="sku">
           {% for p in snap.products %}<option value="{{ p.sku }}">{{ p.sku }} · {{ p.name }}</option>{% endfor %}
         </select>
-        <button type="submit" class="secondary">模拟主库再提交一笔改价</button>
+        <button type="submit" class="secondary">模拟主库再提交一笔改价（单行事务）</button>
       </form>
       <form method="post" action="{{ url_for('reset') }}" class="inline"
             onsubmit="return confirm('恢复演示初始数据？当前进度会被清空。')">
@@ -132,7 +136,7 @@
 <section class="card trial">
   <h2>试跑与提交</h2>
   <form method="post" action="{{ url_for('start_trial') }}" class="inline">
-    <button type="submit" class="primary" {% if not head %}disabled{% endif %}>试跑：跳过队首，推演后续事务</button>
+    <button type="submit" class="primary" {% if not head %}disabled{% endif %}>试跑：整笔跳过队首事务，推演后续事务</button>
     {% if not head %}<span class="small">队列为空，无可试跑。</span>{% endif %}
   </form>
 
@@ -146,39 +150,67 @@
     <p class="summary">{{ pl.summary }}</p>
 
     <div class="trial-block">
-      <h3>① 跳过队首</h3>
+      <h3>① 整笔跳过队首事务</h3>
       {% set s = pl.skipped %}
       <p>
-        第 {{ s.seq }} 笔 · {{ s.txn_label }}（<span class="mono">{{ s.txn_id }}</span>）·
-        <span class="mono">{{ s.sku }}</span> {{ s.name or '' }} ·
-        {{ money(s.old_price) }} → {{ money(s.new_price) }} · v{{ s.expected_ver }} → v{{ s.new_ver }}
-        <span class="small muted">（跳过：副本不改）</span>
+        事务 <span class="mono">{{ s.txn_id }}</span> · {{ s.txn_label }} ·
+        第 {{ s.seq }}{% if s.last_seq != s.seq %}–{{ s.last_seq }}{% endif %} 行 ·
+        共 {{ s.rows|length }} 条明细
+        <span class="small muted">（整笔跳过：副本不改）</span>
       </p>
-      {% if not s.product_found %}<p class="small">注意：该商品在副本中不存在。</p>{% endif %}
+      <table class="mini">
+        <thead><tr><th>行</th><th>商品</th><th>原价 → 新价</th><th>版本</th><th>副本现值</th></tr></thead>
+        <tbody>
+        {% for r in s.rows %}
+          <tr>
+            <td>{{ r.seq }}</td>
+            <td><span class="mono">{{ r.sku }}</span> {{ r.name or '' }}</td>
+            <td class="mono">{{ money(r.old_price) }} → {{ money(r.new_price) }}</td>
+            <td class="mono">v{{ r.expected_ver }} → v{{ r.new_ver }}</td>
+            <td class="mono">
+              {% if r.product_found %}{{ money(r.copy_price) }} / v{{ r.copy_version }}
+              {% else %}副本中无此商品{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
     </div>
 
     <div class="trial-block">
-      <h3>② 后续改价推演</h3>
+      <h3>② 后续事务推演</h3>
       {% if pl.applied %}
-        <ol class="applied">
-          {% for a in pl.applied %}
-          <li>
-            第 {{ a.seq }} 笔 · {{ a.txn_label }} ·
-            <span class="mono">{{ a.sku }}</span> {{ money(a.old_price) }} → {{ money(a.new_price) }} ·
-            v{{ a.old_version }} → v{{ a.new_version }}
-          </li>
-          {% endfor %}
-        </ol>
+        {% for t in pl.applied %}
+        <div class="txn-block">
+          <p class="txn-line">
+            事务 <span class="mono">{{ t.txn_id }}</span> · {{ t.txn_label }} ·
+            第 {{ t.seq }}{% if t.last_seq != t.seq %}–{{ t.last_seq }}{% endif %} 行 ·
+            {{ t.rows|length }} 条明细 <span class="pill good">整笔通过</span>
+          </p>
+          <ol class="applied">
+            {% for a in t.rows %}
+            <li>
+              第 {{ a.seq }} 行 · <span class="mono">{{ a.sku }}</span>
+              {{ money(a.old_price) }} → {{ money(a.new_price) }} ·
+              v{{ a.old_version }} → v{{ a.new_version }}
+              {% if a.within_txn_prior %}<span class="small muted">（承接本笔第 {{ a.prior_seq }} 行改价后的值）</span>{% endif %}
+            </li>
+            {% endfor %}
+          </ol>
+        </div>
+        {% endfor %}
       {% else %}
-        <p class="small muted">队首之后没有可应用的改价。</p>
+        <p class="small muted">队首之后没有整笔通过的可应用事务。</p>
       {% endif %}
 
       {% if pl.conflict %}
         {% set c = pl.conflict %}
         <div class="conflict">
-          <h4>停在整笔事务之前</h4>
-          <p>事务 <span class="mono">{{ c.txn_id }}</span>（{{ c.txn_label }}，第 {{ c.seq }} 笔）·
-            商品 <span class="mono">{{ c.sku }}</span> {{ c.name or '' }}</p>
+          <h4>整笔事务被丢弃</h4>
+          <p>事务 <span class="mono">{{ c.txn_id }}</span>（{{ c.txn_label }}，第
+            {{ c.txn_seq }}{% if c.txn_last_seq != c.txn_seq %}–{{ c.txn_last_seq }}{% endif %} 行，
+            共 {{ c.txn_row_count }} 条明细）的第 {{ c.seq }} 行（本笔第 {{ c.row_in_txn }} 条）校验失败：</p>
+          <p>商品 <span class="mono">{{ c.sku }}</span> {{ c.name or '' }}</p>
           <ul>
             {% for m in c.mismatches %}
             <li>{{ {'price':'原价','version':'版本','sku':'商品'}.get(m.field, m.field) }}：
@@ -186,17 +218,30 @@
             </li>
             {% endfor %}
           </ul>
-          <p class="small">该笔事务整笔未执行；此前的推演结果仅用于展示，不会写库。</p>
+          {% if c.discarded_rows %}
+          <p class="small">本笔在冲突之前已推演的明细也已一并丢弃（不进入推演结果）：</p>
+          <ol class="applied discarded">
+            {% for d in c.discarded_rows %}
+            <li>第 {{ d.seq }} 行 · <span class="mono">{{ d.sku }}</span>
+              {{ money(d.old_price) }} → {{ money(d.new_price) }} ·
+              v{{ d.old_version }} → v{{ d.new_version }}</li>
+            {% endfor %}
+          </ol>
+          {% endif %}
+          <p class="small">
+            该笔事务整笔未执行；仅保留此前整笔通过的事务结果，且不会写库。
+            冲突后的事务不再尝试。
+          </p>
         </div>
       {% endif %}
     </div>
 
     {% if pl.queue_tail_reached %}
     <div class="trial-block">
-      <h3>③ 走到队尾 · 队首商品与主库的剩余差异</h3>
+      <h3>③ 走到队尾 · 被跳过事务与主库的剩余差异</h3>
       {% if pl.trailing_mismatches %}
         <table class="mini">
-          <thead><tr><th>商品</th><th>副本价格</th><th>副本版本</th><th>与主库不符项</th></tr></thead>
+          <thead><tr><th>商品</th><th>最终推演价</th><th>最终推演版本</th><th>与主库不符项</th></tr></thead>
           <tbody>
           {% for m in pl.trailing_mismatches %}
             <tr>
@@ -212,16 +257,16 @@
           {% endfor %}
           </tbody>
         </table>
-        <p class="small muted">这些差异来自被跳过的队首这笔改价，确认提交后仍会保留（跳过的意思是副本不改）。</p>
+        <p class="small muted">这些差异来自被整笔跳过的队首事务，确认提交后仍会保留（跳过的意思是副本不改）。</p>
       {% else %}
-        <p class="small muted">队首涉及的商品在推演结果中与主库一致。</p>
+        <p class="small muted">被跳过事务涉及的商品，在最终推演结果中与主库一致。</p>
       {% endif %}
     </div>
     {% endif %}
 
     <div class="confirm-row">
       <form method="post" action="{{ url_for('confirm') }}" class="inline"
-            onsubmit="return confirm('确认提交“跳过队首 + 后续改价”？')">
+            onsubmit="return confirm('确认提交“整笔跳过队首 + 后续整笔事务”？')">
         <input type="hidden" name="trial_id" value="{{ trial.id }}">
         <button type="submit" class="primary"
           {% if trial.stale or trial.expired or not pl.queue_tail_reached %}disabled{% endif %}>

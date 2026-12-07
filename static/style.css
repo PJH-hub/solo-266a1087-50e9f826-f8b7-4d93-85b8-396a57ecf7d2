@@ -102,8 +102,11 @@ button.primary { font-size: 14px; padding: 9px 18px; font-weight: 600; }
 .snapshot-line { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 14px 0 4px; }
 .summary { font-size: 14px; margin: 6px 0 0; padding: 10px 12px; background: #f7f3e8; border-left: 3px solid var(--accent); border-radius: 6px; }
 .trial-block { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.txn-block { margin: 10px 0 0; padding: 8px 12px; background: #faf8f1; border-radius: 8px; }
+.txn-line { margin: 0 0 4px; font-size: 13.5px; }
 .applied { margin: 4px 0 0; padding-left: 20px; font-size: 13.5px; }
 .applied li { margin: 3px 0; }
+.applied.discarded { color: var(--muted); text-decoration: line-through; }
 .conflict {
   margin-top: 12px; border: 1px solid #ecc5bf; background: var(--bad-soft);
   border-radius: 8px; padding: 10px 14px; color: #5d1c15;
